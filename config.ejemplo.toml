@@ -1,0 +1,13 @@
+# Copie como config.usuario.toml y edite SOLO su copia local; no la comparta.
+# Python 3.11+ lee este archivo como datos TOML, nunca como código.
+# Use comillas simples para rutas Windows (ejemplos genéricos, cambie las rutas).
+victory_exe = ''  # EXE BASE10 F10 verificado o compilación con recibo .base10.json
+game_exe = ''     # EXE de su juego propio y completo
+game_dir = ''     # Carpeta con los datos/DLL; vacío usa la carpeta de game_exe
+streamline_dir = '' # Carpeta de las 8 DLL NVIDIA; sólo necesaria para DLSS/FG
+state_root = ''   # Vacío: LOCALAPPDATA/VIctory-Base10-Compartida; carpeta nueva privada
+
+# nativo | dlss-quality | dlss-quality-fg2 | todo-experimental
+preset = 'nativo'
+# Activa BVH/RT experimental también en otro preset. Por defecto OFF.
+rt_experimental = false

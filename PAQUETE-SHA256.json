@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "purpose": "BASE10 texto portable; no juego/SDK/partidas/binarios/cache",
+  "upstream_commit": "829188e969ffd2907e5867c5d9aca29bd91cb1b6",
+  "default_profile": "nativo",
+  "profiles": [
+    "nativo",
+    "dlss-quality",
+    "dlss-quality-fg2",
+    "todo-experimental"
+  ],
+  "files_sha256": {
+    ".gitignore": "0345fd1a54ce9459586c3a83f0982ee96029652f505183055ace2dc7cb94fefe",
+    "base10.py": "3b9d1b915068028dd0696aa0c75e082b42760218eea2c14e9c118877f4976a55",
+    "comparacion.ejemplo.json": "61eb4b1bc504021ed399cdd9e5e725c99f9ea6d49f01c1998421c35c5383f089",
+    "compilar.ps1": "265d5dd176b0d7e1c29559f5e6bae2bab0e2a986796c5456317f496d19e2b655",
+    "config.ejemplo.toml": "6a155d2d3b702e5dcc7eec9c829900a4218600830481af7f3f00aa49e587e854",
+    "COPYING": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "fuente-base10.json": "8fc881259f23a581d2868efbc7d849a3852446710f879d092790e162aff53d3f",
+    "iniciar.ps1": "b103d62cc2731b1ecc4217123986476c5e23f35aa8e6e51d11f9f1701f1f5310",
+    "NOTICE.md": "acda6ea253737be5653683448341a4971dbffa30fc34f944fd0c84b4fa67280a",
+    "patches/0001-base10.patch": "9fff8a8eac11d446b1fd8b0591df295bad82ec14ce48caec04cd8bc76eab1e4d",
+    "README.md": "90c857c360c99c8d7c03ac68bca5fb412dcdfec87f716bbeafe8b04411150bf6",
+    "test_base10.py": "8557c95fbd7289b57fad82b75e5490501aa036f627bf07cf957789de6cb76372"
+  }
+}
