@@ -2,8 +2,8 @@
 
 Configuración elegida tras ver mundo e imagen correcta caminando y conduciendo
 en un equipo con **32 GB RAM**. Es una base experimental, no una garantía de
-estabilidad, seguridad, 30 FPS ni compatibilidad de todos los efectos. El colega
-con **64 GB** debe medirla: más RAM no aumenta los 16 GB físicos de VRAM de la GPU
+estabilidad, seguridad, 30 FPS ni compatibilidad de todos los efectos. La variante
+con **64 GB de RAM** requiere una comparación medida: más RAM no aumenta los 16 GB físicos de VRAM de la GPU
 ni demuestra que desaparezcan los tirones o la corrupción de imagen.
 
 Esta carpeta contiene **sólo textos, scripts, licencia y parche**. No contiene
@@ -22,12 +22,12 @@ no modifica antivirus/Windows y no inicia nada al importar o comprobar el plan.
 | Driver informado por Windows | 32.0.16.2101 |
 | Salida del perfil base | 2560 × 1440 (1440p) |
 
-El equipo del colega tiene la misma CPU/GPU y **64 GB RAM**. Su prueba está
-**pendiente**: no hay un resultado medido de ese equipo en este paquete.
+La comparación con la misma CPU/GPU y **64 GB de RAM** está
+**pendiente**: este paquete no incluye resultados medidos de esa variante.
 Los datos anteriores identifican el entorno de referencia; no son requisitos
 mínimos ni una promesa de rendimiento para otro equipo o driver.
 
-## Qué cambios hicimos y qué significa BASE10
+## Cambios incluidos en BASE10
 
 El parche reproducible contiene **9 archivos modificados y 2 añadidos** sobre el
 commit fijado. Los cambios de código local y los ajustes upstream se distinguen
@@ -44,9 +44,9 @@ a continuación; que una opción esté activada no demuestra una ganancia causal
 | Cristales/reflejos (`VICTORY_RAYMISS_KEEP=1`) | Ajuste ya disponible en el upstream fijado, conservado tras observar cristales más limpios en una prueba. Persistieron otros artefactos; no prueba corrección total de cristales, brillo o reflejos. |
 | Alias y descriptores (`VICTORY_ALIAS_TARGETS=0`, `VICTORY_DYNAMIC_SLOTS=393216`) | Dos opciones upstream disponibles en F10, seleccionadas para esta base. No son un trasplante completo de la release oficial 29.02 ni prueban por sí solas menos RAM o más FPS. |
 
-El usuario eligió esta base después de confirmar mundo, control e imagen buena
-caminando y conduciendo. Esa observación visual y su impresión de fluidez son
-distintas de una comparación A/B de la misma escena. Un HUD instantáneo de FPS
+Esta base se seleccionó tras comprobar la carga del mundo, el control del personaje
+y una imagen correcta en recorridos a pie y en vehículo. La evaluación visual y la
+fluidez percibida son distintas de una comparación A/B de la misma escena. Un HUD instantáneo de FPS
 no es la media de conducción. **No se ha demostrado una ganancia causal, 30 FPS
 sostenidos ni que RAM/VRAM estén resueltas**; la presión de memoria seguía siendo
 un punto de investigación.
@@ -154,8 +154,8 @@ python -B .\base10.py --action play --preset nativo
 
 Por defecto, el estado nuevo queda en `LOCALAPPDATA/VIctory-Base10-Compartida`.
 Cada perfil tiene HOME y caché separados; todos comparten **sólo el DATA nuevo
-del mismo jugador**, para continuar su progreso. No se importan partidas nuestras
-ni se copia/restaura ninguna partida existente. Para usar su propio progreso,
+del mismo jugador**, para continuar su progreso. El paquete no incluye ni importa partidas
+existentes, ni copia o restaura datos de otras instalaciones. Para usar su propio progreso,
 haga primero su copia de seguridad y siga el mecanismo de importación del runtime
 manualmente. No apunte `state_root` a un directorio ajeno lleno.
 
