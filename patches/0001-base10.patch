@@ -1,0 +1,1824 @@
+--- /dev/null
++++ b/crates/victory-gpu/examples/prepare_used_masked.rs
+@@ -0,0 +1,50 @@
++//! Dedicated cache preparation; does not load or launch a title.
++//! Run `prepare` and then `verify` as separate processes with the same RAW env.
++
++#[cfg(windows)]
++fn main() -> anyhow::Result<()> {
++    use std::path::{Path, PathBuf};
++    use victory_gpu::pipeline::known::{prepare_used_masked, UsedMaskedMode};
++    let args: Vec<_> = std::env::args_os().skip(1).collect();
++    if args.len() == 1 && args[0] == "--help" {
++        println!("prepare_used_masked prepare|verify|verify-all --targets <absolute-key-list>\n\
++                  Requires VICTORY_CACHE_DIR and a list from the offline key matcher.\n\
++                  Uses the inherited RAW environment and cache. No title is launched.\n\
++                  Prepare is not proof of persistence: verify in a separate process.");
++        return Ok(());
++    }
++    anyhow::ensure!(args.len() == 3 && args[1] == "--targets", "use --help");
++    let mode = match args[0].to_str() {
++        Some("prepare") => UsedMaskedMode::Prepare,
++        Some("verify") => UsedMaskedMode::VerifyLoadedOnly,
++        Some("verify-all") => UsedMaskedMode::VerifyAllUsed,
++        _ => anyhow::bail!("mode must be prepare, verify or verify-all"),
++    };
++    let targets_path = Path::new(&args[2]);
++    anyhow::ensure!(targets_path.is_absolute(), "the target list path must be absolute");
++    let text = std::fs::read_to_string(targets_path)?;
++    let targets: Vec<_> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
++    anyhow::ensure!(!targets.is_empty() && targets.len() <= 100_000, "expected 1 to 100000 requested masked keys");
++    let cache = PathBuf::from(std::env::var_os("VICTORY_CACHE_DIR")
++        .filter(|p| !p.is_empty()).ok_or_else(|| anyhow::anyhow!("VICTORY_CACHE_DIR is required"))?);
++    anyhow::ensure!(cache.is_absolute() && cache.is_dir(), "cache must be an existing absolute directory");
++    let cache = cache.canonicalize()?;
++    // Keep game-derived cache contents out of the source tree.
++    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize()?;
++    anyhow::ensure!(!cache.starts_with(source), "cache must stay outside the source tree");
++    let report = prepare_used_masked(cache.join("shaders"), &targets, mode)?;
++    // Printed only after preparation's save request, or after all load-only checks.
++    println!("RESULT mode={:?} targets={} normal_checked={} save_requested={} persistence_verified={}",
++        report.mode, report.pipelines.len(), report.normal_checked, report.save_requested,
++        report.mode != UsedMaskedMode::Prepare);
++    for p in &report.pipelines {
++        println!("KEY {} base={} loaded={} made={}", p.key, p.base_key, p.loaded, p.made);
++    }
++    Ok(())
++}
++
++#[cfg(not(windows))]
++fn main() {
++    eprintln!("prepare_used_masked requires Windows and the same D3D12 driver as the game");
++    std::process::exit(2);
++}
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -6062,7 +6062,9 @@
+     }
+ 
+     fn record_framegen_camera(&self, list: &HostList) {
+-        if !crate::streamline::fsr::ml_active() {
++        let framegen = crate::streamline::fsr::ml_active();
++        let raw_trace = crate::streamline::fsr::camera::rawtrace::enabled();
++        if !framegen && !raw_trace {
+             return;
+         }
+         let Some(pipeline) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+@@ -6072,11 +6074,25 @@
+         {
+             return;
+         }
+-        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return };
+-        let Some(handle) = table.checked_add(8 * 4) else { return };
+-        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
+-        let Some(viewport) = self.viewports.first() else { return };
+-        crate::streamline::fsr::camera::record(list, address, size, [viewport.Width, viewport.Height]);
++        let candidate = (|| {
++            let Root::Table(table) = self.roots_ref(false).get(1)? else { return None };
++            let handle = table.checked_add(8 * 4)?;
++            let View::Constant(address, size) = crate::descriptor::view(handle)? else { return None };
++            let viewport = self.viewports.first()?;
++            Some((address, size, [viewport.Width, viewport.Height]))
++        })();
++        let Some((address, size, viewport)) = candidate else {
++            if raw_trace {
++                crate::streamline::fsr::camera::rawtrace::unknown();
++            }
++            return;
++        };
++        if raw_trace {
++            crate::streamline::fsr::camera::rawtrace::record(address, size, viewport);
++        }
++        if framegen {
++            crate::streamline::fsr::camera::record(list, address, size, viewport);
++        }
+     }
+ 
+     pub(crate) fn draw(
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -754,7 +754,10 @@
+     #[cfg(feature = "diagnostics")]
+     crate::book::check();
+     crate::residency::refresh();
+-    if crate::residency::pressured() {
++    // Possible pagefile growth is not commit available to a driver compile now.
++    // Let idle storage go under the same hard floor, even when residency counts
++    // that growth and has not entered pressure. Live resources keep their owners.
++    if crate::residency::pressured() || crate::memguard::commit_tight() {
+         trim_spare_uploads();
+         trim_spare_chunks();
+         crate::texback::trim_read_backs();
+@@ -14369,6 +14372,8 @@
+         frame: u64,
+         video: bool,
+     ) -> Option<bool> {
++        // CPU diagnostic only: no waits, GPU commands, or presentation claim.
++        crate::streamline::fsr::camera::rawtrace::present(frame);
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
+         let base_view = crate::compose::view(&desc);
+--- a/crates/victory-gpu/src/memguard.rs
++++ b/crates/victory-gpu/src/memguard.rs
+@@ -102,6 +102,17 @@
+ pub(crate) fn figures_now() -> Option<Figures> {
+     let m = crate::residency::memory_status()?;
+     Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
++}
++
++/// Whether idle storage should be reclaimed under the compile's hard commit
++/// floor. This uses commit available now, without potential pagefile growth;
++/// it neither admits a compile nor changes the residency state.
++pub(crate) fn commit_tight() -> bool {
++    commit_tight_with(figures_now(), floors())
++}
++
++fn commit_tight_with(figures: Option<Figures>, floors: Floors) -> bool {
++    decide(0, figures, floors) == Verdict::Commit
+ }
+ 
+ /// The floors of this run.
+@@ -218,6 +229,20 @@
+     }
+ 
+     #[test]
++    fn idle_trim_uses_only_the_current_hard_commit_floor() {
++        let cases = [
++            (figures(20 * GB, 4 * GB - 1), floors(), true, "below hard floor"),
++            (figures(20 * GB, 4 * GB), floors(), false, "exactly at hard floor"),
++            (figures(GB - 1, 40 * GB), floors(), false, "soft physical floor only"),
++            (None, floors(), false, "unknown figures"),
++            (figures(0, 0), floors_of(None, Some("0")), false, "hard floor disabled"),
++        ];
++        for (figures, floors, expected, case) in cases {
++            assert_eq!(super::commit_tight_with(figures, floors), expected, "{case}");
++        }
++    }
++
++    #[test]
+     fn a_floor_of_zero_is_not_checked_and_unknown_figures_let_it_through() {
+         let off = floors_of(Some("0"), Some("0"));
+         assert_eq!(decide(40 * GB, figures(0, 0), off), Verdict::Allow);
+--- a/crates/victory-gpu/src/pipeline/known.rs
++++ b/crates/victory-gpu/src/pipeline/known.rs
+@@ -307,6 +307,232 @@
+ /// Writes the library [`use_library`] filled.
+ pub fn keep_library() {
+     super::library::save(true);
++}
++
++/// The dedicated masked preparation tool never writes a recipe to the book:
++/// its current format cannot distinguish normal and masked translations.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum UsedMaskedMode {
++    /// Make or load the requested PSOs, then request a library save. A separate
++    /// process using `VerifyLoadedOnly` must still prove persistence.
++    Prepare,
++    /// Load only: even a failed first choice followed by a successful fallback
++    /// is rejected. No driver compilation is allowed by the library gate.
++    VerifyLoadedOnly,
++    /// Also verify every normal early recipe. The union must be exactly the
++    /// early list; this does not imply those recipes were all stored earlier.
++    VerifyAllUsed,
++}
++
++#[derive(Debug)]
++pub struct UsedMaskedPipeline {
++    pub key: String,
++    pub base_key: String,
++    pub loaded: u64,
++    pub made: u64,
++}
++
++#[derive(Debug)]
++pub struct UsedMaskedReport {
++    pub mode: UsedMaskedMode,
++    pub normal_checked: usize,
++    /// A request, not an acknowledgement: `keep_library` returns no status.
++    pub save_requested: bool,
++    pub pipelines: Vec<UsedMaskedPipeline>,
++}
++
++struct MaskedBase {
++    key: String,
++    shaders: Vec<Arc<Shader>>,
++    graphics: Option<Box<GraphicsState>>,
++}
++
++struct MaskedRecipe {
++    key: String,
++    base_key: String,
++    shaders: Vec<Arc<Shader>>,
++    graphics: Option<Box<GraphicsState>>,
++}
++
++/// The exact title key used by `Pending::new`; tests compare the two paths.
++/// This does not create a Pending, start a worker, or note a book entry.
++fn recipe_key(shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> String {
++    let mut hash = blake3::Hasher::new();
++    for shader in shaders {
++        hash.update(shader.stage.as_bytes());
++        hash.update(shader.hash.as_bytes());
++    }
++    hash.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
++    hash.finalize().to_hex()[..32].to_owned()
++}
++
++fn valid_recipe_key(key: &str) -> bool {
++    key.len() == 32 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++/// Match exactly what `host_pipeline_masked` does: only the first pixel is
++/// replaced, using a fresh masked translation; the whole graphics state stays.
++fn masked_recipe(base: &MaskedBase) -> Option<MaskedRecipe> {
++    let graphics = base.graphics.as_ref()?.clone();
++    let pixel = base.shaders.iter().position(|s| s.stage == "pixel")?;
++    let mut shaders = base.shaders.clone();
++    shaders[pixel] = shaders[pixel].masked();
++    Some(MaskedRecipe {
++        key: recipe_key(&shaders, Some(&graphics)),
++        base_key: base.key.clone(),
++        shaders,
++        graphics: Some(graphics),
++    })
++}
++
++/// Pure selection: no host, translation, library load, writer, or GPU call.
++fn select_used_masked(
++    used: &HashSet<String>,
++    targets: &[String],
++    bases: &[MaskedBase],
++) -> anyhow::Result<Vec<MaskedRecipe>> {
++    anyhow::ensure!(!targets.is_empty(), "the masked target list is empty");
++    anyhow::ensure!(targets.iter().all(|k| valid_recipe_key(k)), "invalid masked target key");
++    let wanted: HashSet<_> = targets.iter().cloned().collect();
++    anyhow::ensure!(wanted.len() == targets.len(), "duplicate masked target key");
++    anyhow::ensure!(wanted.is_subset(used), "a masked target was not requested in the early list");
++    let mut found = HashMap::new();
++    let mut normal = HashSet::new();
++    for base in bases {
++        anyhow::ensure!(used.contains(&base.key), "an unrequested normal base was supplied");
++        anyhow::ensure!(normal.insert(base.key.clone()), "duplicate normal base {}", base.key);
++        anyhow::ensure!(base.shaders.iter().all(|s| !s.masked), "a base is already masked: {}", base.key);
++        anyhow::ensure!(
++            recipe_key(&base.shaders, base.graphics.as_deref()) == base.key,
++            "normal recipe hash mismatch: {}", base.key
++        );
++        anyhow::ensure!(!wanted.contains(&base.key), "target is a normal book entry: {}", base.key);
++        let Some(recipe) = masked_recipe(&base) else { continue };
++        if wanted.contains(&recipe.key) {
++            anyhow::ensure!(
++                !found.contains_key(&recipe.key),
++                "ambiguous masked target {}", recipe.key
++            );
++            found.insert(recipe.key.clone(), recipe);
++        }
++    }
++    let covered: HashSet<_> = found.keys().cloned().collect();
++    let mut missing: Vec<_> = wanted.difference(&covered).cloned().collect();
++    missing.sort();
++    anyhow::ensure!(missing.is_empty(), "unmatched masked targets: {}", missing.join(","));
++    // Caller order is stable and explicitly supplied, never all derived variants.
++    Ok(targets.iter().map(|key| found.remove(key).expect("all targets checked")).collect())
++}
++
++/// Reconstruct only normal recipes requested by this cache's early list.
++/// Unlike `read`, this does not repair a torn tail or start the book writer.
++fn used_masked_bases(dir: &Path, used: &HashSet<String>, targets: &[String]) -> anyhow::Result<Vec<MaskedBase>> {
++    let shader_len = std::fs::metadata(dir.join(SHADERS))?.len();
++    let pipeline_len = std::fs::metadata(dir.join(PIPELINES))?.len();
++    let mut places = HashMap::new();
++    let end = walk_shaders(dir, |stage, hash, at, len| {
++        places.insert(hash, (stage, at, len));
++    });
++    anyhow::ensure!(end == shader_len, "incomplete shader book; not repaired by this tool");
++    let target_set: HashSet<_> = targets.iter().cloned().collect();
++    let mut entries = Vec::new();
++    let mut invalid = false;
++    let mut normal_targets = Vec::new();
++    let end = walk_pipelines(dir, |_, entry| {
++        let Some(id) = entry.get(..16) else { invalid = true; return };
++        let key: String = id.iter().map(|b| format!("{b:02x}")).collect();
++        if target_set.contains(&key) { normal_targets.push(key.clone()) }
++        if used.contains(&key) { entries.push((key, entry.to_vec())) }
++    })?;
++    anyhow::ensure!(!invalid && end == pipeline_len, "incomplete pipeline book; not repaired by this tool");
++    anyhow::ensure!(normal_targets.is_empty(), "a masked target already has an on-disk normal recipe");
++    anyhow::ensure!(
++        std::fs::metadata(dir.join(SHADERS))?.len() == shader_len
++            && std::fs::metadata(dir.join(PIPELINES))?.len() == pipeline_len,
++        "the book changed during selection; stop concurrent writers"
++    );
++    let mut file = std::fs::File::open(dir.join(SHADERS))?;
++    let mut read = |hash: &[u8; 32]| {
++        let &(_, at, len) = places.get(hash)?;
++        let mut bytes = vec![0; len as usize];
++        file.seek(SeekFrom::Start(at)).ok()?;
++        file.read_exact(&mut bytes).ok()?;
++        // A corrupt container/index must not be relabelled as a valid recipe.
++        (*blake3::hash(&bytes).as_bytes() == *hash).then_some(bytes)
++    };
++    entries.into_iter().map(|(key, entry)| {
++        let (shaders, graphics) = parse(&entry, &mut read)
++            .ok_or_else(|| anyhow::anyhow!("cannot reconstruct normal recipe {key}"))?;
++        Ok(MaskedBase { key, shaders, graphics })
++    }).collect()
++}
++
++/// Prepare an explicit list of used masked variants, or verify that a fresh
++/// process loads exactly those variants without any compilation fallback.
++///
++/// `shaders` is the existing `VICTORY_CACHE_DIR/shaders`. The caller must keep
++/// the game's RAW settings, adapter, driver and caches identical, and exclude
++/// concurrent game/warm processes. This function never changes the book format,
++/// notes masked recipes, changes normal warm markers, or starts a title.
++/// Preparation requests a save only after every PSO is present; it cannot prove
++/// StorePipeline/serialization succeeded. Use VerifyLoadedOnly in ANOTHER process.
++pub fn prepare_used_masked(
++    shaders: PathBuf,
++    targets: &[String],
++    mode: UsedMaskedMode,
++) -> anyhow::Result<UsedMaskedReport> {
++    use std::sync::atomic::Ordering::Relaxed;
++    anyhow::ensure!(
++        !std::env::var("VICTORY_SHADER_CAPS").is_ok_and(|v| v.trim() == "1"),
++        "VICTORY_SHADER_CAPS=1 bypasses the library verification gate"
++    );
++    anyhow::ensure!(
++        super::library::MADE.load(Relaxed) == 0 && super::library::LOADED.load(Relaxed) == 0,
++        "run this tool in a fresh process, separate from preparation and the game"
++    );
++    use_library(shaders.clone());
++    anyhow::ensure!(
++        super::library::folder().as_deref() == Some(shaders.with_file_name("pipelines").as_path()),
++        "the pipeline cache was already configured elsewhere"
++    );
++    let dir = shaders.with_file_name("pipelines");
++    let used = super::library::early_keys();
++    let bases = used_masked_bases(&dir, &used, targets)?;
++    let normal_checked = bases.len();
++    let mut selected = select_used_masked(&used, targets, &bases)?;
++    if mode == UsedMaskedMode::VerifyAllUsed {
++        for base in bases {
++            selected.push(MaskedRecipe {
++                key: base.key.clone(), base_key: base.key,
++                shaders: base.shaders, graphics: base.graphics,
++            });
++        }
++        let covered: HashSet<_> = selected.iter().map(|r| r.key.clone()).collect();
++        anyhow::ensure!(covered == used && selected.len() == used.len(),
++            "normal plus masked targets do not cover exactly the early list");
++    }
++    let mut pipelines = Vec::with_capacity(selected.len());
++    for recipe in selected {
++        let guard = (mode != UsedMaskedMode::Prepare).then(super::library::verify_loads_only);
++        let loaded_before = super::library::LOADED.load(Relaxed);
++        let made_before = super::library::MADE.load(Relaxed);
++        let pipeline = HostPipeline::new(&recipe.shaders, recipe.graphics.as_deref());
++        let loaded = super::library::LOADED.load(Relaxed).saturating_sub(loaded_before);
++        let made = super::library::MADE.load(Relaxed).saturating_sub(made_before);
++        let misses = guard.as_ref().map_or(0, |g| g.misses());
++        anyhow::ensure!(pipeline.is_some(), "no host pipeline for {}", recipe.key);
++        anyhow::ensure!(
++            mode == UsedMaskedMode::Prepare || (loaded == 1 && made == 0 && misses == 0),
++            "load-only failed for {}: loaded={loaded}, made={made}, misses={misses}", recipe.key
++        );
++        // Only a key and counters leave this helper; no shader/state payload.
++        pipelines.push(UsedMaskedPipeline { key: recipe.key, base_key: recipe.base_key, loaded, made });
++        drop(pipeline);
++        drop(guard);
++    }
++    let save_requested = mode == UsedMaskedMode::Prepare;
++    if save_requested { keep_library() }
++    Ok(UsedMaskedReport { mode, normal_checked, save_requested, pipelines })
+ }
+ 
+ /// Makes the host pipelines of those of `which` (numbers in the file) and
+@@ -689,3 +915,101 @@
+         let _ = std::fs::remove_dir_all(&dir);
+     }
+ }
++
++#[cfg(test)]
++mod used_masked_tests {
++    use super::*;
++
++    fn base(first: &'static str, label: &str) -> MaskedBase {
++        let shaders = vec![
++            super::super::shader(first, format!("masked fixture {first} {label}").as_bytes()),
++            super::super::shader("pixel", format!("masked fixture pixel {label}").as_bytes()),
++        ];
++        let graphics = Some(Box::new(GraphicsState { sample_mask: 7, depth_bounds: true, ..Default::default() }));
++        let key = recipe_key(&shaders, graphics.as_deref());
++        MaskedBase { key, shaders, graphics }
++    }
++
++    fn used(base: &MaskedBase, target: &str) -> HashSet<String> {
++        [base.key.clone(), target.to_owned()].into_iter().collect()
++    }
++
++    #[test]
++    fn used_masked_key_matches_the_runtime_and_preserves_the_normal_translation() {
++        for first in ["vertex", "mesh"] {
++            let base = base(first, &format!("key {first}"));
++            let pixel = &base.shaders[1];
++            // A failed/already attempted normal translation cannot be mistaken
++            // for a masked translation: the twin starts with an empty cell.
++            assert!(pixel.translated.set(None).is_ok());
++            let masked = masked_recipe(&base).expect("has graphics and pixel");
++            assert!(!pixel.masked);
++            assert!(pixel.translated.get().is_some());
++            assert!(masked.shaders[1].masked);
++            assert!(masked.shaders[1].translated.get().is_none());
++            assert_eq!(masked.shaders[1].hash, format!("{}-mask", pixel.hash));
++            assert_eq!(masked.shaders[1].container, pixel.container);
++            assert!(Arc::ptr_eq(&masked.shaders[0], &base.shaders[0]));
++            assert!(!Arc::ptr_eq(&masked.shaders[1], pixel));
++            assert_eq!(masked.graphics.as_ref().unwrap().describe(), base.graphics.as_ref().unwrap().describe());
++            let pending = super::super::make::Pending::new(masked.shaders.clone(), masked.graphics.clone());
++            assert_eq!(masked.key, pending.key());
++            assert_ne!(masked.key, base.key);
++            assert_eq!(recipe_key(&base.shaders, base.graphics.as_deref()), base.key);
++        }
++    }
++
++    #[test]
++    fn used_masked_selection_is_only_the_explicit_requested_subset() {
++        let a = base("vertex", "subset a");
++        let b = base("mesh", "subset b");
++        let target = masked_recipe(&b).unwrap().key;
++        let used: HashSet<_> = [a.key.clone(), b.key.clone(), target.clone()].into_iter().collect();
++        let selected = select_used_masked(&used, std::slice::from_ref(&target), &[a, b]).unwrap();
++        assert_eq!(selected.len(), 1);
++        assert_eq!(selected[0].key, target);
++        assert!(selected[0].shaders[1].masked);
++    }
++
++    #[test]
++    fn used_masked_selection_rejects_bad_missing_normal_and_duplicate_targets() {
++        let a = base("vertex", "reject target");
++        let target = masked_recipe(&a).unwrap().key;
++        let used = used(&a, &target);
++        assert!(select_used_masked(&used, &[], &[]).is_err());
++        assert!(select_used_masked(&used, &["not hex".into()], &[]).is_err());
++        assert!(select_used_masked(&used, &[target.clone(), target.clone()], &[]).is_err());
++        assert!(select_used_masked(&used, std::slice::from_ref(&target), &[]).is_err());
++        assert!(select_used_masked(&used, std::slice::from_ref(&a.key), std::slice::from_ref(&a)).is_err());
++        let not_used: HashSet<_> = [a.key.clone()].into_iter().collect();
++        assert!(select_used_masked(&not_used, &[target], &[a]).is_err());
++    }
++
++    #[test]
++    fn used_masked_selection_rejects_changed_base_state() {
++        let mut a = base("vertex", "changed state");
++        let target = masked_recipe(&a).unwrap().key;
++        let used = used(&a, &target);
++        a.graphics.as_mut().unwrap().sample_mask ^= 1;
++        let err = select_used_masked(&used, &[target], &[a]).err().unwrap();
++        assert!(err.to_string().contains("normal recipe hash mismatch"));
++    }
++
++    #[test]
++    fn used_masked_selection_rejects_duplicate_or_ambiguous_base_records() {
++        let a = base("mesh", "duplicate base");
++        let target = masked_recipe(&a).unwrap().key;
++        let used = used(&a, &target);
++        let duplicate = MaskedBase { key: a.key.clone(), shaders: a.shaders.clone(), graphics: a.graphics.clone() };
++        let err = select_used_masked(&used, &[target], &[a, duplicate]).err().unwrap();
++        assert!(err.to_string().contains("duplicate normal base"));
++    }
++
++    #[test]
++    fn used_masked_selection_does_not_invent_a_pixel_for_compute() {
++        let shaders = vec![super::super::shader("compute", b"masked fixture compute")];
++        let key = recipe_key(&shaders, None);
++        let a = MaskedBase { key, shaders, graphics: None };
++        assert!(masked_recipe(&a).is_none());
++    }
++}
+--- a/crates/victory-gpu/src/pipeline/library.rs
++++ b/crates/victory-gpu/src/pipeline/library.rs
+@@ -814,6 +814,51 @@
+     *ON.get_or_init(|| std::env::var("VICTORY_LIBRARY_LOADS").is_ok_and(|v| v.trim() == "never"))
+ }
+ 
++thread_local! {
++    /// Scoped verification never enters the driver's compile path.
++    static VERIFY_LOAD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++    /// Cumulative per thread, so an inner miss remains visible to outer scopes.
++    static VERIFY_LOAD_MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// A load-only scope on this thread. It must not move to another worker.
++/// The depth preserves nesting even when guards are dropped out of order.
++pub(crate) struct VerifyLoadsOnly {
++    first_miss: u64,
++    _same_thread: std::marker::PhantomData<std::rc::Rc<()>>,
++}
++
++pub(crate) fn verify_loads_only() -> VerifyLoadsOnly {
++    VERIFY_LOAD_DEPTH.with(|depth| depth.set(depth.get().checked_add(1).expect("too many load-only scopes")));
++    VerifyLoadsOnly { first_miss: VERIFY_LOAD_MISSES.get(), _same_thread: std::marker::PhantomData }
++}
++
++impl VerifyLoadsOnly {
++    /// Includes misses in nested scopes, even if a later fallback loaded a PSO.
++    pub(crate) fn misses(&self) -> u64 {
++        VERIFY_LOAD_MISSES.get().wrapping_sub(self.first_miss)
++    }
++}
++
++impl Drop for VerifyLoadsOnly {
++    fn drop(&mut self) {
++        VERIFY_LOAD_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
++    }
++}
++
++/// Both create branches call this before admission or the create closure.
++/// A missing library and a failed load are observable misses, never compiles.
++fn create_if_allowed<T>(why: &str, create: impl FnOnce() -> windows::core::Result<T>) -> windows::core::Result<T> {
++    if VERIFY_LOAD_DEPTH.get() != 0 {
++        VERIFY_LOAD_MISSES.with(|count| count.set(count.get().wrapping_add(1)));
++        return Err(windows::core::Error::new(
++            windows::Win32::Foundation::E_FAIL,
++            format!("pipeline load-only verification: {why}; compilation disabled"),
++        ));
++    }
++    create()
++}
++
+ /// The pipeline named `name`: loaded from the library by `load` if it is
+ /// there with the same description, else made by `create` and stored.
+ pub(crate) fn pipeline(
+@@ -827,11 +872,13 @@
+         // it finds no memory it ends the process: not started while the PC is
+         // short (`crate::compilemem`); the maker is told, and makes the
+         // pipeline again later.
+-        let Some(_permit) = crate::compilemem::begin(name) else {
+-            return Err(crate::memguard::refusal());
+-        };
+-        MADE.fetch_add(1, Ordering::Relaxed);
+-        return create();
++        return create_if_allowed("no reusable library", || {
++            let Some(_permit) = crate::compilemem::begin(name) else {
++                return Err(crate::memguard::refusal());
++            };
++            MADE.fetch_add(1, Ordering::Relaxed);
++            create()
++        });
+     };
+     let began = std::time::Instant::now();
+     let (loaded, named, held, during_save) = if never_load() {
+@@ -888,13 +935,13 @@
+         Err(e) => e,
+     };
+     // Compiled outside any lock: compiles take up to seconds.
+-    let pso = {
++    let pso = create_if_allowed("library load missed", || {
+         let Some(_permit) = crate::compilemem::begin(name) else {
+             return Err(crate::memguard::refusal());
+         };
+         let _call = call("make", name);
+-        create()?
+-    };
++        create()
++    })?;
+     MADE.fetch_add(1, Ordering::Relaxed);
+     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+     crate::host::trail(|| {
+@@ -1761,3 +1808,59 @@
+         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+     }
+ }
++
++#[cfg(test)]
++mod load_only_tests {
++    use super::{create_if_allowed, verify_loads_only, VERIFY_LOAD_DEPTH};
++    use std::cell::Cell;
++    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
++
++    #[test]
++    fn verification_calls_neither_create_branch() {
++        let calls = Cell::new(0);
++        let scope = verify_loads_only();
++        for why in ["no reusable library", "library load missed"] {
++            let result = create_if_allowed(why, || {
++                calls.set(calls.get() + 1);
++                Ok(42u32)
++            });
++            assert_eq!(result.unwrap_err().code(), E_FAIL);
++        }
++        assert_eq!(calls.get(), 0);
++        assert_eq!(scope.misses(), 2);
++    }
++
++    #[test]
++    fn ordinary_creation_preserves_success_and_error() {
++        assert_eq!(VERIFY_LOAD_DEPTH.get(), 0);
++        assert_eq!(create_if_allowed("miss", || Ok(42u32)).unwrap(), 42);
++        let result: windows::core::Result<()> = create_if_allowed("miss", || Err(E_INVALIDARG.into()));
++        assert_eq!(result.unwrap_err().code(), E_INVALIDARG);
++    }
++
++    #[test]
++    fn nested_scopes_restore_even_out_of_order_and_inner_miss_reaches_outer() {
++        let outer = verify_loads_only();
++        let inner = verify_loads_only();
++        let _ = create_if_allowed::<()>("inner miss", || panic!("must not compile"));
++        assert_eq!(inner.misses(), 1);
++        assert_eq!(outer.misses(), 1);
++        drop(outer);
++        assert_eq!(VERIFY_LOAD_DEPTH.get(), 1);
++        let _ = create_if_allowed::<()>("still active", || panic!("must not compile"));
++        assert_eq!(inner.misses(), 2);
++        drop(inner);
++        assert_eq!(VERIFY_LOAD_DEPTH.get(), 0);
++    }
++
++    #[test]
++    fn unwinding_restores_scope() {
++        let result = std::panic::catch_unwind(|| {
++            let _scope = verify_loads_only();
++            panic!("synthetic unwind");
++        });
++        assert!(result.is_err());
++        assert_eq!(VERIFY_LOAD_DEPTH.get(), 0);
++        assert_eq!(create_if_allowed("normal afterwards", || Ok(9u32)).unwrap(), 9);
++    }
++}
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -991,6 +991,32 @@
+     *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
+ }
+ 
++/// Waits with [`DONE`]'s lock held; whether the unfinished work spent its
++/// time budget. A memory deferral leaves `made` unset, but notifies this
++/// condition too. It is not a timeout, even if its cooldown passed before
++/// the waiter got to run: no worker can finish an unqueued pipeline.
++fn wait_for_pipeline(
++    p: &Pending,
++    started: Instant,
++    left: Duration,
++    mut held: std::sync::MutexGuard<'_, ()>,
++) -> bool {
++    loop {
++        if p.made.get().is_some()
++            || p.retry_waits()
++            || (p.retry_at.load(Ordering::Relaxed) != 0 && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED)
++        {
++            return false;
++        }
++        let rest = left.saturating_sub(started.elapsed());
++        if rest.is_zero() {
++            return true;
++        }
++        let _span = crate::timeline::span("wait for demanded pipeline");
++        held = DONE.1.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
++    }
++}
++
+ /// Waits for `p` while frame `frame` has budget left.
+ fn wait(p: &Pending, frame: u64) {
+     let screen = p.waits_as_screen();
+@@ -1036,22 +1062,14 @@
+     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+         boost(p, true);
+     }
+-    let (lock, done) = &DONE;
+-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-    while p.made.get().is_none() {
+-        let rest = left.saturating_sub(started.elapsed());
+-        if rest.is_zero() {
+-            break;
+-        }
+-        let _span = crate::timeline::span("wait for demanded pipeline");
+-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+-    }
+-    drop(held);
++    let held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
++    let timed_out = wait_for_pipeline(p, started, left, held);
+     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+         boost(p, false);
+     }
+     let waited = started.elapsed().min(left);
+     if screen
++        && timed_out
+         && screen_wait_once()
+         && p.made.get().is_none()
+         && !p.ran_out.swap(true, Ordering::Relaxed)
+@@ -1927,6 +1945,66 @@
+         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+     }
+ 
++    /// Publish the deferral only after the waiter releases DONE's lock in
++    /// the condition wait. This covers the ready-check/worker-defer race,
++    /// not just a cooldown already visible before the wait begins.
++    #[test]
++    fn a_memory_deferral_wakes_an_existing_wait_without_a_timeout() {
++        let p = Arc::new(Pending::new(Vec::new(), None));
++        p.queue_state.store(MAKING, Ordering::Relaxed);
++        let waiting = p.clone();
++        let (entered, began) = std::sync::mpsc::channel();
++        let (finished, result) = std::sync::mpsc::channel();
++        let waiter = std::thread::spawn(move || {
++            let held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
++            entered.send(()).unwrap();
++            let timed_out = wait_for_pipeline(&waiting, Instant::now(), Duration::from_secs(30), held);
++            finished.send(timed_out).unwrap();
++        });
++        began.recv_timeout(Duration::from_secs(5)).expect("the waiter takes DONE's lock");
++        {
++            // The waiter cannot release this lock before entering the
++            // condition wait: its pipeline is neither made nor deferred.
++            let _held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
++            p.defer();
++            DONE.1.notify_all();
++        }
++        let outcome = result.recv_timeout(Duration::from_secs(5));
++        if outcome.is_err() {
++            // Release an old, faulty waiter before failing this test.
++            let _held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
++            let _ = p.made.set(None);
++            DONE.1.notify_all();
++        }
++        waiter.join().expect("the waiter exits");
++        assert_eq!(outcome, Ok(false), "a deferral is not a spent 30-second budget");
++        assert!(p.made.get().is_none(), "the deferral must not cache a refusal");
++        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
++    }
++
++    /// A delayed wake must notice an unqueued deferral after its cooldown
++    /// too. An old deadline must not cancel a new queued build's wait.
++    #[test]
++    fn waiting_distinguishes_an_expired_deferral_from_requeued_work() {
++        let p = Pending::new(Vec::new(), None);
++        p.retry_at.store(1, Ordering::Relaxed);
++        while crate::host::now_ms() < 1 {
++            std::thread::yield_now();
++        }
++        assert!(!p.retry_waits(), "the old cooldown has passed");
++        let timed_out = |p: &Pending| {
++            let held = DONE.0.lock().unwrap_or_else(|e| e.into_inner());
++            wait_for_pipeline(p, Instant::now(), Duration::ZERO, held)
++        };
++        assert!(!timed_out(&p), "an unqueued deferral is not a timeout");
++        for state in [EARLY, REQUESTED, MAKING] {
++            p.queue_state.store(state, Ordering::Relaxed);
++            assert!(timed_out(&p), "requeued work can spend its budget despite an old deadline");
++        }
++        let _ = p.made.set(None);
++        assert!(!timed_out(&p), "a completed refusal is not still being waited for");
++    }
++
+     /// A panic after a compile was put off on the thread is a failure of its
+     /// own, recorded, not a pause.
+     #[test]
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -2966,6 +2966,12 @@
+         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+     };
+     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
++    // Opt-in A/B: preserve the existing second filter unless explicitly asked.
++    // With both budgets tight the card policy may reclaim mapped idle copies;
++    // host pressure alone still requires the full unmapped-range proof.
++    let vram_idle_fix = crate::asked_for!("VICTORY_VRAM_IDLE_FIX");
++    let require_unmapped = idle_copy_requires_unmapped(host_idle.is_some(), unmapped_only, vram_idle_fix);
++    let corrected_card_policy = vram_idle_fix && host_idle.is_some() && !unmapped_only;
+     // Past the soft budget the copies idle for a while go down to it, as on
+     // a full card; nothing is refused for it ([`room`] stands).
+     let (idle_ms, most) = match soft_budget() {
+@@ -2982,6 +2988,7 @@
+     // For the trail (`crate::host::trail`): how many went, their bytes,
+     // and the first one.
+     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
++    let (mut policy_retired, mut policy_retired_bytes) = (0u64, 0u64);
+     let all = textures();
+     // First, whatever the card's use: copies of placed textures the title
+     // streamed out (their first page unmapped) that nothing holds and nothing
+@@ -3115,7 +3122,7 @@
+                     && crate::host::references(&host.texture) == 1
+             });
+             if idle {
+-                let pressure_gone = if host_idle.is_some() {
++                let pressure_gone = if require_unmapped {
+                     let Backing::Address(address) = r.backing else { continue };
+                     if !r.host.placed.load(Relaxed) || crate::texture::host_wrote(at) {
+                         continue;
+@@ -3163,6 +3170,10 @@
+             if unmapped_only {
+                 HOST_PRESSURE[0].fetch_add(1, Relaxed);
+                 HOST_PRESSURE[1].fetch_add(host.bytes, Relaxed);
++            }
++            if corrected_card_policy {
++                policy_retired += 1;
++                policy_retired_bytes += host.bytes;
+             }
+             crate::host::retire(host);
+         }
+@@ -3259,6 +3270,16 @@
+             budget >> 20
+         );
+     }
++    if policy_retired > 0 {
++        // At most one line per submission sweep (once a second). These are
++        // actual detachments on the corrected branch, not counterfactual
++        // savings or bytes already returned to the OS: retire still waits.
++        tracing::info!(
++            retired_textures = policy_retired,
++            retired_bytes = policy_retired_bytes,
++            "idle VRAM policy: copies retired under joint host/card pressure (VICTORY_VRAM_IDLE_FIX=1); physical release remains deferred"
++        );
++    }
+     if went > 0 {
+         crate::host::trail(|| {
+             format!(
+@@ -3268,6 +3289,13 @@
+             )
+         });
+     }
++}
++
++/// The actual second filter in the idle-copy detach path. Off preserves
++/// its old host-pressure rule; on consumes the already selected policy instead.
++/// Kept pure so tests do not mutate process environment or initialise a GPU.
++fn idle_copy_requires_unmapped(host_pressured: bool, unmapped_only: bool, fix: bool) -> bool {
++    if fix { unmapped_only } else { host_pressured }
+ }
+ 
+ /// Decides `(idle_ms, most, unmapped_only)` for [`let_go_idle`].
+@@ -7199,6 +7227,62 @@
+     }
+ 
+     #[test]
++    fn vram_idle_fix_off_preserves_the_existing_detach_filter() {
++        for host_pressured in [false, true] {
++            for unmapped_only in [false, true] {
++                assert_eq!(idle_copy_requires_unmapped(host_pressured, unmapped_only, false), host_pressured);
++            }
++        }
++    }
++
++    #[test]
++    fn vram_idle_fix_keeps_mapped_copies_when_only_host_memory_is_tight() {
++        let host_idle = Some(1_000);
++        let (_, _, unmapped_only) = idle_sweep_policy(host_idle, (600_000, u64::MAX));
++        assert!(unmapped_only);
++        for fix in [false, true] {
++            // A mapped copy cannot pass the real second filter in either mode.
++            assert!(idle_copy_requires_unmapped(host_idle.is_some(), unmapped_only, fix));
++        }
++    }
++
++    #[test]
++    fn vram_idle_fix_allows_the_card_policy_gate_when_both_memories_are_tight() {
++        for card_rule in [(5_000, 128 << 20), (1_500, u64::MAX)] {
++            let host_idle = Some(1_000);
++            let (idle, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
++            assert_eq!((idle, most), card_rule);
++            assert!(!unmapped_only);
++            assert!(idle_copy_requires_unmapped(host_idle.is_some(), unmapped_only, false));
++            assert!(!idle_copy_requires_unmapped(host_idle.is_some(), unmapped_only, true));
++            // This covers policy + the actual production gate. Age, holders,
++            // writes and deferred destruction still have their own checks;
++            // this pure test does not create or free a GPU texture.
++        }
++    }
++
++    #[test]
++    fn vram_idle_fix_does_not_change_card_only_or_relaxed_policy() {
++        for card_rule in [(600_000, u64::MAX), (5_000, 128 << 20)] {
++            let (_, _, unmapped_only) = idle_sweep_policy(None, card_rule);
++            for fix in [false, true] {
++                assert!(!idle_copy_requires_unmapped(false, unmapped_only, fix));
++            }
++        }
++    }
++
++    #[test]
++    fn vram_idle_fix_does_not_treat_a_soft_cap_as_permission_to_drop_mapped_host_copies() {
++        let gib = 1u64 << 30;
++        let host_idle = Some(1_000);
++        let (idle, most, unmapped_only) = idle_sweep_policy(host_idle, (600_000, u64::MAX));
++        let (soft_idle, soft_most) = soft_keep(9 * gib, 7 * gib, (idle, most));
++        assert_eq!((soft_idle, soft_most), (1_000, u64::MAX));
++        // Soft budgeting is applied after policy and must not broaden it.
++        assert!(idle_copy_requires_unmapped(host_idle.is_some(), unmapped_only, true));
++    }
++
++    #[test]
+     fn idle_sweep_policy_keeps_vram_eviction_active_under_host_pressure() {
+         // Neither card nor host pressured: card's relaxed 10-minute rule.
+         assert_eq!(idle_sweep_policy(None, (600_000, u64::MAX)), (600_000, u64::MAX, false));
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -2002,6 +2002,9 @@
+         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+         .min_by_key(|(_, v)| v.capacity())
+         .map(|(i, _)| i);
++    if crate::asked_for!("VICTORY_RAM_IDLE_TRIM") {
++        RAM_IDLE_SNAPSHOT_EVENTS[usize::from(fit.is_none())].fetch_add(1, Ordering::Relaxed);
++    }
+     let mut v = match fit {
+         Some(i) => pool.swap_remove(i),
+         None => Vec::with_capacity(n),
+@@ -2038,9 +2041,34 @@
+             .and_then(|v| v.trim().parse::<usize>().ok())
+             .map(|mb| mb.min(512) << 20)
+     });
++    // Do not refill the large idle cache between one-second pressure sweeps.
++    // OFF leaves cap and the legacy selection below exactly as before.
++    let idle_cap = if crate::asked_for!("VICTORY_RAM_IDLE_TRIM") {
++        RAM_IDLE_SNAPSHOT_CAP.load(Ordering::Relaxed)
++    } else {
++        u64::MAX
++    };
++    let cap = ram_idle_snapshot_cap(cap, idle_cap);
+     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+     pool.push(v);
+     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
++    if let Some(cap) = cap.filter(|_| idle_cap != u64::MAX) {
++        let before = RamIdleSnapshotSize {
++            count: pool.len() as u64,
++            bytes: pool.iter().map(|v| v.capacity() as u64).fold(0, u64::saturating_add),
++        };
++        let after = partition_idle_snapshots(&mut pool, cap as u64, snapshots_kept(), &|v: &Vec<u8>| v.capacity() as u64);
++        let gone = pool.split_off(after.count as usize);
++        drop(pool);
++        let dropping = std::time::Instant::now();
++        drop(gone);
++        let drop_us = dropping.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
++        note_idle_snapshot_retirement(RamIdleSnapshotSize {
++            count: before.count.saturating_sub(after.count),
++            bytes: before.bytes.saturating_sub(after.bytes),
++        }, drop_us);
++        return;
++    }
+     let (mut kept, mut total) = (0, 0usize);
+     for v in pool.iter().take(snapshots_kept()) {
+         total = total.saturating_add(v.capacity());
+@@ -2053,6 +2081,338 @@
+     let gone = pool.split_off(kept);
+     drop(pool);
+     drop(gone);
++}
++
++/// Only the CPU snapshot buffers already returned to `POOL` may be reclaimed.
++/// This opt-in does not touch a shadow's `before`, an active copy-back, or a
++/// D3D12 object. The figures are actual OS headroom, never possible pagefile growth.
++/// Published by the one-second OS sample; no per-snapshot OS query. MAX keeps
++/// the legacy policy (also the initial state and the flag-OFF behaviour).
++static RAM_IDLE_SNAPSHOT_CAP: AtomicU64 = AtomicU64::new(u64::MAX);
++/// Pool hits, fresh Vec requests, and idle capacities retired (count, bytes, drop us).
++/// Requests are not OS allocations; retired capacity is not measured OS release.
++static RAM_IDLE_SNAPSHOT_EVENTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++fn ram_idle_snapshot_cap(existing: Option<usize>, idle_cap: u64) -> Option<usize> {
++    if idle_cap == u64::MAX {
++        existing
++    } else {
++        let cap = idle_cap.min(usize::MAX as u64) as usize;
++        Some(existing.map_or(cap, |existing| existing.min(cap)))
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum RamIdleSnapshotPolicy {
++    Disabled,
++    Unknown,
++    Keep,
++    Trim(u64),
++}
++
++fn ram_idle_snapshot_policy(enabled: bool, figures: Option<[u64; 2]>) -> RamIdleSnapshotPolicy {
++    if !enabled {
++        return RamIdleSnapshotPolicy::Disabled;
++    }
++    let Some([physical, commit]) = figures else {
++        return RamIdleSnapshotPolicy::Unknown;
++    };
++    const MIB: u64 = 1 << 20;
++    // The existing critical-commit threshold, applied to current headroom.
++    // A physically exhausted PC also drops the idle cache rather than its live work.
++    if commit < 1536 * MIB || physical < 256 * MIB {
++        RamIdleSnapshotPolicy::Trim(0)
++    } else if commit < 4096 * MIB || physical < 1024 * MIB {
++        RamIdleSnapshotPolicy::Trim(64 * MIB)
++    } else {
++        RamIdleSnapshotPolicy::Keep
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct RamIdleSnapshotSize {
++    count: u64,
++    bytes: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct RamIdleSnapshotSample {
++    policy: RamIdleSnapshotPolicy,
++    busy: bool,
++    before: Option<RamIdleSnapshotSize>,
++    after: Option<RamIdleSnapshotSize>,
++    drop_us: Option<u64>,
++}
++
++/// Partitions without dropping any item. Oversized entries are skipped rather
++/// than making a smaller useful entry unreachable; callers drop the tail unlocked.
++fn partition_idle_snapshots<T>(
++    pool: &mut [T],
++    limit: u64,
++    count_limit: usize,
++    capacity: &impl Fn(&T) -> u64,
++) -> RamIdleSnapshotSize {
++    let (mut kept, mut bytes) = (0, 0u64);
++    for i in 0..pool.len() {
++        let size = capacity(&pool[i]);
++        if limit > 0 && kept < count_limit && size <= limit.saturating_sub(bytes) {
++            pool.swap(kept, i);
++            kept += 1;
++            bytes += size;
++        }
++    }
++    RamIdleSnapshotSize { count: kept as u64, bytes }
++}
++
++fn note_idle_snapshot_retirement(retired: RamIdleSnapshotSize, drop_us: u64) {
++    if retired.count > 0 {
++        RAM_IDLE_SNAPSHOT_EVENTS[2].fetch_add(retired.count, Ordering::Relaxed);
++        RAM_IDLE_SNAPSHOT_EVENTS[3].fetch_add(retired.bytes, Ordering::Relaxed);
++        RAM_IDLE_SNAPSHOT_EVENTS[4].fetch_add(drop_us, Ordering::Relaxed);
++    }
++}
++
++/// The generic path is also tested with drop probes. No element leaves the
++/// mutex while borrowed by another owner: only this mutex's idle values are
++/// partitioned. Destroy removed values after unlocking, including oversized ones.
++fn sample_idle_snapshot_pool<T>(
++    pool: &Mutex<Vec<T>>,
++    policy: RamIdleSnapshotPolicy,
++    capacity: impl Fn(&T) -> u64,
++) -> RamIdleSnapshotSample {
++    let mut sample = RamIdleSnapshotSample { policy, busy: false, before: None, after: None, drop_us: None };
++    if matches!(policy, RamIdleSnapshotPolicy::Disabled | RamIdleSnapshotPolicy::Unknown) {
++        return sample;
++    }
++    let mut pool = match pool.try_lock() {
++        Ok(pool) => pool,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => {
++            sample.busy = true;
++            return sample;
++        }
++    };
++    let before = RamIdleSnapshotSize {
++        count: pool.len() as u64,
++        bytes: pool.iter().map(&capacity).fold(0, u64::saturating_add),
++    };
++    sample.before = Some(before);
++    let gone = match policy {
++        RamIdleSnapshotPolicy::Trim(limit) => {
++            let after = partition_idle_snapshots(&mut pool, limit, usize::MAX, &capacity);
++            sample.after = Some(after);
++            pool.split_off(after.count as usize)
++        }
++        _ => {
++            sample.after = Some(before);
++            Vec::new()
++        }
++    };
++    drop(pool);
++    let dropping = std::time::Instant::now();
++    drop(gone);
++    sample.drop_us = Some(dropping.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
++    sample
++}
++
++/// One sample at most per second, only with VICTORY_RAM_IDLE_TRIM=1. Changed
++/// samples are logged; a busy mutex has unknown sizes, never a synthetic zero.
++/// Capacity retired is not a measurement of OS commit or physical RAM freed.
++fn trim_idle_snapshots() {
++    let enabled = crate::asked_for!("VICTORY_RAM_IDLE_TRIM");
++    if !enabled {
++        return;
++    }
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let now = crate::host::now_ms();
++    let next = NEXT.load(Ordering::Relaxed);
++    if now < next || NEXT.compare_exchange(next, now.saturating_add(1000), Ordering::Relaxed, Ordering::Relaxed).is_err() {
++        return;
++    }
++    let figures = crate::residency::memory_status().map(|s| [s.ullAvailPhys, s.ullAvailPageFile]);
++    let policy = ram_idle_snapshot_policy(enabled, figures);
++    RAM_IDLE_SNAPSHOT_CAP.store(match policy {
++        RamIdleSnapshotPolicy::Trim(limit) => limit,
++        _ => u64::MAX,
++    }, Ordering::Relaxed);
++    let sample = sample_idle_snapshot_pool(&POOL, policy, |v| v.capacity() as u64);
++    let retired = sample.before.zip(sample.after).map(|(before, after)| RamIdleSnapshotSize {
++        count: before.count.saturating_sub(after.count),
++        bytes: before.bytes.saturating_sub(after.bytes),
++    });
++    if let (Some(retired), Some(drop_us)) = (retired, sample.drop_us) {
++        note_idle_snapshot_retirement(retired, drop_us);
++    }
++    let events = std::array::from_fn::<_, 5, _>(|i| RAM_IDLE_SNAPSHOT_EVENTS[i].load(Ordering::Relaxed));
++    static LAST: Mutex<Option<(RamIdleSnapshotSample, [u64; 4])>> = Mutex::new(None);
++    // Duration alone does not turn an unchanged sample into another log line.
++    let mut key = sample;
++    key.drop_us = None;
++    let key = (key, [events[0], events[1], events[2], events[3]]);
++    {
++        let mut last = match LAST.try_lock() {
++            Ok(last) => last,
++            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++            Err(std::sync::TryLockError::WouldBlock) => return,
++        };
++        if *last == Some(key) {
++            return;
++        }
++        *last = Some(key);
++    }
++    tracing::info!(
++        policy = ?sample.policy,
++        busy = sample.busy,
++        before_count = ?sample.before.map(|s| s.count),
++        before_capacity_bytes = ?sample.before.map(|s| s.bytes),
++        after_count = ?sample.after.map(|s| s.count),
++        after_capacity_bytes = ?sample.after.map(|s| s.bytes),
++        retired_count = ?retired.map(|s| s.count),
++        retired_capacity_bytes = ?retired.map(|s| s.bytes),
++        retired_drop_us = ?sample.drop_us,
++        pool_hits_total = events[0],
++        fresh_vec_requests_total = events[1],
++        retired_count_total = events[2],
++        retired_capacity_bytes_total = events[3],
++        retired_drop_us_total = events[4],
++        physical_free_mib = ?figures.map(|s| s[0] >> 20),
++        actual_commit_free_mib = ?figures.map(|s| s[1] >> 20),
++        "idle CPU snapshot pool (VICTORY_RAM_IDLE_TRIM=1); retired capacity is not OS memory saved"
++    );
++}
++
++#[cfg(test)]
++mod ram_idle_snapshot_tests {
++    use super::{Mutex, RamIdleSnapshotPolicy as Policy, RamIdleSnapshotSize, partition_idle_snapshots, ram_idle_snapshot_cap, ram_idle_snapshot_policy, sample_idle_snapshot_pool};
++    use std::sync::{Arc, Weak};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    const MIB: u64 = 1 << 20;
++
++    #[test]
++    fn actual_headroom_selects_strict_hot_cap_or_drain() {
++        assert_eq!(ram_idle_snapshot_policy(false, Some([0, 0])), Policy::Disabled);
++        assert_eq!(ram_idle_snapshot_policy(true, None), Policy::Unknown);
++        assert_eq!(ram_idle_snapshot_policy(true, Some([1024 * MIB, 4096 * MIB])), Policy::Keep);
++        assert_eq!(ram_idle_snapshot_policy(true, Some([1024 * MIB, 4096 * MIB - 1])), Policy::Trim(64 * MIB));
++        assert_eq!(ram_idle_snapshot_policy(true, Some([1024 * MIB - 1, 8192 * MIB])), Policy::Trim(64 * MIB));
++        assert_eq!(ram_idle_snapshot_policy(true, Some([4096 * MIB, 1536 * MIB])), Policy::Trim(64 * MIB));
++        assert_eq!(ram_idle_snapshot_policy(true, Some([4096 * MIB, 1536 * MIB - 1])), Policy::Trim(0));
++        assert_eq!(ram_idle_snapshot_policy(true, Some([256 * MIB - 1, 8192 * MIB])), Policy::Trim(0));
++    }
++
++    #[test]
++    fn published_cap_never_loosens_an_explicit_cap_and_unlimited_preserves_legacy() {
++        assert_eq!(ram_idle_snapshot_cap(None, u64::MAX), None);
++        assert_eq!(ram_idle_snapshot_cap(Some(7), u64::MAX), Some(7));
++        assert_eq!(ram_idle_snapshot_cap(None, 64), Some(64));
++        assert_eq!(ram_idle_snapshot_cap(Some(32), 64), Some(32));
++        assert_eq!(ram_idle_snapshot_cap(Some(128), 64), Some(64));
++        assert_eq!(ram_idle_snapshot_cap(Some(32), 0), Some(0));
++    }
++
++    #[test]
++    fn disabled_and_unknown_neither_lock_nor_inspect_the_pool() {
++        let pool = Mutex::new(vec![200u64, 32, 16]);
++        let held = pool.lock().unwrap();
++        for policy in [Policy::Disabled, Policy::Unknown] {
++            let sample = sample_idle_snapshot_pool(&pool, policy, |_| panic!("must not inspect"));
++            assert!(!sample.busy);
++            assert_eq!((sample.before, sample.after), (None, None));
++        }
++        assert_eq!(*held, [200, 32, 16]);
++    }
++
++    #[test]
++    fn contended_pool_is_unknown_and_unchanged_not_empty() {
++        let pool = Mutex::new(vec![200u64, 32, 16]);
++        let held = pool.lock().unwrap();
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Trim(0), |v| *v);
++        assert!(sample.busy);
++        assert_eq!((sample.before, sample.after), (None, None));
++        assert_eq!(*held, [200, 32, 16]);
++    }
++
++    #[test]
++    fn hot_cap_rejects_oversized_first_and_keeps_fitting_smaller_buffers() {
++        let pool = Mutex::new(vec![200u64, 32, 16, 8]);
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Trim(48), |v| *v);
++        assert_eq!(sample.before, Some(RamIdleSnapshotSize { count: 4, bytes: 256 }));
++        assert_eq!(sample.after, Some(RamIdleSnapshotSize { count: 2, bytes: 48 }));
++        assert_eq!(*pool.lock().unwrap(), [32, 16]);
++    }
++
++    #[test]
++    fn pressure_return_respects_count_limit_while_skipping_oversized_entries() {
++        let mut pool = vec![200u64, 32, 16, 8];
++        let after = partition_idle_snapshots(&mut pool, 64, 1, &|v| *v);
++        assert_eq!(after, RamIdleSnapshotSize { count: 1, bytes: 32 });
++        assert_eq!(pool[0], 32);
++        let after = partition_idle_snapshots(&mut pool, 64, 0, &|v| *v);
++        assert_eq!(after, RamIdleSnapshotSize { count: 0, bytes: 0 });
++    }
++
++    #[test]
++    fn keep_preserves_order_count_and_capacity_and_critical_drains_even_zero_capacity() {
++        let pool = Mutex::new(vec![200u64, 0, 32]);
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Keep, |v| *v);
++        assert_eq!(sample.before, Some(RamIdleSnapshotSize { count: 3, bytes: 232 }));
++        assert_eq!(sample.after, sample.before);
++        assert_eq!(*pool.lock().unwrap(), [200, 0, 32]);
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Trim(0), |v| *v);
++        assert_eq!(sample.after, Some(RamIdleSnapshotSize { count: 0, bytes: 0 }));
++        assert!(pool.lock().unwrap().is_empty());
++    }
++
++    struct DropProbe {
++        capacity: u64,
++        pool: Weak<Mutex<Vec<DropProbe>>>,
++        drops: Arc<AtomicUsize>,
++    }
++
++    impl Drop for DropProbe {
++        fn drop(&mut self) {
++            if let Some(pool) = self.pool.upgrade() {
++                assert!(pool.try_lock().is_ok(), "a retired value was destroyed under the pool mutex");
++            }
++            self.drops.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    #[test]
++    fn retired_values_drop_after_unlock_and_active_values_are_not_touched() {
++        let drops = Arc::new(AtomicUsize::new(0));
++        let pool = Arc::new(Mutex::new(Vec::new()));
++        let make = |capacity| DropProbe { capacity, pool: Arc::downgrade(&pool), drops: drops.clone() };
++        let active = make(999);
++        pool.lock().unwrap().extend([make(128), make(16)]);
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Trim(16), |v| v.capacity);
++        assert_eq!(sample.after, Some(RamIdleSnapshotSize { count: 1, bytes: 16 }));
++        assert_eq!(drops.load(Ordering::Relaxed), 1);
++        assert_eq!(active.capacity, 999);
++        let reused = pool.lock().unwrap().pop().unwrap();
++        assert_eq!(reused.capacity, 16);
++        drop(reused);
++        assert_eq!(drops.load(Ordering::Relaxed), 2);
++        drop(active);
++        assert_eq!(drops.load(Ordering::Relaxed), 3);
++    }
++
++    #[test]
++    fn retained_real_vec_can_be_reused_with_contents_unchanged() {
++        let small = vec![7u8; 16];
++        let limit = small.capacity() as u64;
++        let pool = Mutex::new(vec![vec![3u8; 128], small]);
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Trim(limit), |v| v.capacity() as u64);
++        assert_eq!(sample.after, Some(RamIdleSnapshotSize { count: 1, bytes: limit }));
++        let mut reused = pool.lock().unwrap().pop().unwrap();
++        assert_eq!(reused, [7u8; 16]);
++        reused.clear();
++        reused.extend_from_slice(&[4u8; 8]);
++        pool.lock().unwrap().push(reused);
++        let sample = sample_idle_snapshot_pool(&pool, Policy::Keep, |v| v.capacity() as u64);
++        assert_eq!(sample.after, Some(RamIdleSnapshotSize { count: 1, bytes: limit }));
++    }
+ }
+ 
+ const NOT_WATCHED: u8 = 2;
+@@ -4897,6 +5257,8 @@
+ /// The next read of that memory makes a new copy and copies the window
+ /// again. Called before a submission starts, by the thread that submits.
+ pub(crate) fn let_go_idle() {
++    // Before LOOSE's early return: the idle CPU pool is independent of windows.
++    trim_idle_snapshots();
+     const IDLE_FRAMES: u64 = 4;
+     trim_exact_pool(crate::residency::pressured());
+     let_go_taken_over();
+--- a/crates/victory-gpu/src/streamline/fsr/camera.rs
++++ b/crates/victory-gpu/src/streamline/fsr/camera.rs
+@@ -6,6 +6,8 @@
+ use std::sync::Mutex;
+ 
+ use crate::host::HostList;
++
++pub(crate) mod rawtrace;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub(crate) struct Pose {
+@@ -156,25 +158,37 @@
+     }
+ }
+ 
+-pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2]) {
++#[derive(Clone, Copy)]
++enum SampleReadError {
++    WrongSize,
++    Unreadable,
++    Malformed,
++}
++
++/// The existing CPU camera read, shared with the opt-in RAW observer.
++/// No payload is retained or logged; this is not a GPU readback.
++fn read_sample(address: u64, size: u32, viewport: [f32; 2]) -> Result<Sample, SampleReadError> {
+     if size != BUFFER_SIZE {
+-        return;
++        return Err(SampleReadError::WrongSize);
+     }
+     let mut bytes = [0; 52 * 4];
+-    if !crate::host::read_into(address as *const u8, &mut bytes) {
+-        return;
++    if address == 0 || !crate::host::read_into(address as *const u8, &mut bytes) {
++        return Err(SampleReadError::Unreadable);
+     }
+     let chunks = bytes.as_chunks::<4>().0;
+     let words = std::array::from_fn(|i| f32::from_le_bytes(chunks[i]));
+-    let Some(sample) = Sample::decode(&words, viewport) else {
+-        return;
+-    };
++    Sample::decode(&words, viewport).ok_or(SampleReadError::Malformed)
++}
++
++pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2]) {
++    let Ok(sample) = read_sample(address, size, viewport) else { return };
+     static FIRST_SAMPLE: std::sync::Once = std::sync::Once::new();
+     FIRST_SAMPLE.call_once(|| tracing::info!(?viewport, "FSR 4: decoded first velocity-pass camera"));
+     list.record_framegen_camera(|recording| add_sample(&mut recording.after, sample));
+ }
+ 
+ pub(crate) fn clear() {
++    rawtrace::reset();
+     CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+ }
+ 
+--- /dev/null
++++ b/crates/victory-gpu/src/streamline/fsr/camera/rawtrace.rs
+@@ -0,0 +1,457 @@
++//! Opt-in CPU observation of the existing velocity-pass camera candidate.
++//! This does not select world cells, cull draws, or feed frame generation.
++//! A decoded pose is not a verified camera in metres or a displayed-frame pose.
++//! Each one-second capture window allows at most two 208-byte reads, the
++//! second only at the same title wait-frame token. State is fixed-size;
++//! neither FSR's queue nor a worker is used.
++
++use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
++use std::sync::{Mutex, MutexGuard, TryLockError};
++
++use super::{Pose, Sample, SampleReadError};
++
++const INTERVAL_MS: u64 = 1_000;
++const STALE_MS: u64 = 2_500;
++const READS_PER_WINDOW: u8 = 2;
++const READS_IN_FLIGHT: u8 = 2;
++
++pub(crate) fn enabled() -> bool {
++    crate::asked_for!("VICTORY_RAW_CAMERA_TRACE")
++}
++
++#[derive(Clone, Copy, Default)]
++struct Counts {
++    attempted: u64,
++    valid: u64,
++    rejected: u64,
++    unknown: u64,
++    throttled: u64,
++    resets: u64,
++}
++
++#[derive(Clone, Copy)]
++struct Permit {
++    epoch: u64,
++    window: u64,
++}
++
++#[derive(Clone, Copy)]
++struct Window {
++    id: u64,
++    frame: u64,
++    at_ms: u64,
++    reads: u8,
++    pending: u8,
++    sample: Option<Sample>,
++    ambiguous: bool,
++    rejected: bool,
++    unknown: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Status {
++    Unknown,
++    DecodedCandidate,
++    Ambiguous,
++    Rejected,
++    Stale,
++}
++
++impl Status {
++    fn name(self) -> &'static str {
++        match self {
++            Self::Unknown => "unknown",
++            Self::DecodedCandidate => "decoded_candidate",
++            Self::Ambiguous => "ambiguous",
++            Self::Rejected => "rejected",
++            Self::Stale => "stale",
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++struct Snapshot {
++    epoch: u64,
++    status: Status,
++    pose: Option<Pose>,
++    sample_frame: Option<u64>,
++    age_ms: Option<u64>,
++    pending: u8,
++    counts: Counts,
++}
++
++struct Trace {
++    epoch: u64,
++    serial: u64,
++    window: Option<Window>,
++    next_read_ms: u64,
++    last_report_ms: Option<u64>,
++    counts: Counts,
++}
++
++impl Trace {
++    const fn new() -> Self {
++        Self {
++            epoch: 0,
++            serial: 0,
++            window: None,
++            next_read_ms: 0,
++            last_report_ms: None,
++            counts: Counts { attempted: 0, valid: 0, rejected: 0, unknown: 0, throttled: 0, resets: 0 },
++        }
++    }
++
++    fn sync_epoch(&mut self, epoch: u64) {
++        if self.epoch != epoch {
++            self.epoch = epoch;
++            self.window = None;
++            self.counts.resets = self.counts.resets.saturating_add(1);
++            // Preserve both limiters across resets.
++        }
++    }
++
++    fn claim(&mut self, now_ms: u64, frame: u64) -> Option<Permit> {
++        if now_ms >= self.next_read_ms {
++            self.serial = self.serial.wrapping_add(1);
++            self.next_read_ms = now_ms.saturating_add(INTERVAL_MS);
++            self.window = Some(Window {
++                id: self.serial, frame, at_ms: now_ms, reads: 0, pending: 0,
++                sample: None, ambiguous: false, rejected: false, unknown: false,
++            });
++        }
++        let Some(window) = self.window.as_mut() else {
++            self.counts.throttled = self.counts.throttled.saturating_add(1);
++            return None;
++        };
++        if window.frame != frame || window.reads == READS_PER_WINDOW {
++            self.counts.throttled = self.counts.throttled.saturating_add(1);
++            return None;
++        }
++        window.reads += 1;
++        window.pending += 1;
++        self.counts.attempted = self.counts.attempted.saturating_add(1);
++        Some(Permit { epoch: self.epoch, window: window.id })
++    }
++
++    fn complete(&mut self, permit: Permit, result: Result<Sample, SampleReadError>) {
++        let epoch = self.epoch;
++        let Some(window) = self.window.as_mut().filter(|window| {
++            permit.epoch == epoch && permit.window == window.id
++        }) else {
++            self.counts.unknown = self.counts.unknown.saturating_add(1);
++            return;
++        };
++        window.pending = window.pending.saturating_sub(1);
++        match result {
++            Ok(sample) => {
++                self.counts.valid = self.counts.valid.saturating_add(1);
++                if let Some(first) = window.sample {
++                    window.ambiguous |= first != sample;
++                } else {
++                    window.sample = Some(sample);
++                }
++            }
++            Err(SampleReadError::Unreadable) => {
++                self.counts.unknown = self.counts.unknown.saturating_add(1);
++                window.unknown = true;
++            }
++            Err(SampleReadError::WrongSize | SampleReadError::Malformed) => {
++                self.counts.rejected = self.counts.rejected.saturating_add(1);
++                window.rejected = true;
++            }
++        }
++    }
++
++    fn unknown(&mut self) {
++        self.counts.unknown = self.counts.unknown.saturating_add(1);
++        if let Some(window) = self.window.as_mut() {
++            window.unknown = true;
++        }
++    }
++
++    fn snapshot(&self, now_ms: u64) -> Snapshot {
++        let mut out = Snapshot {
++            epoch: self.epoch, status: Status::Unknown, pose: None,
++            sample_frame: None, age_ms: None, pending: 0, counts: self.counts,
++        };
++        if let Some(window) = self.window {
++            let age = now_ms.checked_sub(window.at_ms);
++            out.sample_frame = Some(window.frame);
++            out.age_ms = age;
++            out.pending = window.pending;
++            out.status = if age.is_none_or(|age| age > STALE_MS) {
++                Status::Stale
++            } else if window.ambiguous {
++                Status::Ambiguous
++            } else if window.rejected {
++                Status::Rejected
++            } else if window.unknown || window.pending != 0 || window.sample.is_none() {
++                Status::Unknown
++            } else {
++                out.pose = window.sample.map(|sample| sample.pose);
++                Status::DecodedCandidate
++            };
++        }
++        out
++    }
++
++    fn report(&mut self, now_ms: u64) -> Option<Snapshot> {
++        if self.last_report_ms.is_some_and(|last| now_ms.saturating_sub(last) < INTERVAL_MS) {
++            return None;
++        }
++        self.last_report_ms = Some(now_ms);
++        Some(self.snapshot(now_ms))
++    }
++}
++
++static TRACE: Mutex<Trace> = Mutex::new(Trace::new());
++static EPOCH: AtomicU64 = AtomicU64::new(0);
++static BUSY: AtomicU64 = AtomicU64::new(0);
++static READING: AtomicU8 = AtomicU8::new(0);
++
++struct ReadSlot<'a>(&'a AtomicU8);
++
++impl Drop for ReadSlot<'_> {
++    fn drop(&mut self) {
++        self.0.fetch_sub(1, Ordering::Relaxed);
++    }
++}
++
++fn read_slot(active: &AtomicU8) -> Option<ReadSlot<'_>> {
++    active.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
++        if count < READS_IN_FLIGHT { Some(count + 1) } else { None }
++    }).ok().map(|_| ReadSlot(active))
++}
++
++fn state() -> Option<MutexGuard<'static, Trace>> {
++    match TRACE.try_lock() {
++        Ok(state) => Some(state),
++        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
++        Err(TryLockError::WouldBlock) => {
++            BUSY.fetch_add(1, Ordering::Relaxed);
++            None
++        }
++    }
++}
++
++/// Called only after the existing two-shader velocity-pass detector matched.
++/// The copy uses the same CPU helper as FSR's camera reader. That helper may
++/// materialise soft mappings; this is bounded observation, not zero-overhead tracing.
++pub(crate) fn record(address: u64, size: u32, viewport: [f32; 2]) {
++    if !enabled() {
++        return;
++    }
++    let Some(_read_slot) = read_slot(&READING) else {
++        BUSY.fetch_add(1, Ordering::Relaxed);
++        return;
++    };
++    let permit = {
++        let Some(mut state) = state() else { return };
++        let now = crate::host::now_ms();
++        state.sync_epoch(EPOCH.load(Ordering::Acquire));
++        let Some(permit) = state.claim(now, crate::frame::current()) else { return };
++        permit
++    };
++    // No observer mutex is held while the existing checked CPU copy runs.
++    let result = super::read_sample(address, size, viewport);
++    let Some(mut state) = state() else { return };
++    state.sync_epoch(EPOCH.load(Ordering::Acquire));
++    state.complete(permit, result);
++}
++
++/// Matched pass but no usable root/constant view/viewport. Never substitutes zero.
++pub(crate) fn unknown() {
++    if !enabled() {
++        return;
++    }
++    let Some(mut state) = state() else { return };
++    state.sync_epoch(EPOCH.load(Ordering::Acquire));
++    state.unknown();
++}
++
++/// A present attempt heartbeat, including unknown/stale cases. It is not proof
++/// that the recorded draw ran on the GPU or that this pose belongs to that present.
++pub(crate) fn present(present_frame: u64) {
++    if !enabled() {
++        return;
++    }
++    let (now, snapshot) = {
++        let Some(mut state) = state() else { return };
++        let now = crate::host::now_ms();
++        state.sync_epoch(EPOCH.load(Ordering::Acquire));
++        let Some(snapshot) = state.report(now) else { return };
++        (now, snapshot)
++    };
++    tracing::info!(
++        epoch = snapshot.epoch, observer_ms = now, present_frame,
++        record_wait_frame = ?snapshot.sample_frame, sample_age_ms = ?snapshot.age_ms,
++        status = snapshot.status.name(), pose = ?snapshot.pose,
++        valid = snapshot.counts.valid, rejected = snapshot.counts.rejected,
++        unknown = snapshot.counts.unknown, busy = BUSY.load(Ordering::Relaxed),
++        attempted = snapshot.counts.attempted, throttled = snapshot.counts.throttled,
++        pending_reads = snapshot.pending, active_reads = READING.load(Ordering::Relaxed),
++        resets = snapshot.counts.resets,
++        units = "WORLD_UNITS_UNVERIFIED", source = "velocity_pass_cpu_recording",
++        "RAW camera observer: candidate only; no radius or streaming change"
++    );
++}
++
++pub(crate) fn reset() {
++    if enabled() {
++        // Invalidate an in-flight read even if the state mutex is momentarily busy.
++        EPOCH.fetch_add(1, Ordering::AcqRel);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sample(x: f32) -> Sample {
++        Sample {
++            pose: Pose { position: [x, 0.0, 0.0], ..Pose::LEGACY },
++            viewport: [1920.0, 1080.0], projection_offset: [0.0, 0.0],
++        }
++    }
++
++    fn permit(state: &mut Trace, now: u64, frame: u64) -> Permit {
++        let Some(permit) = state.claim(now, frame) else {
++            panic!("a synthetic capture is due");
++        };
++        permit
++    }
++
++    #[test]
++    fn raw_trace_decodes_the_existing_layout_and_rejects_bad_input() {
++        let mut words = [0.0; 52];
++        for at in [0, 5, 10, 15, 16, 21, 32, 37, 42, 47, 51] {
++            words[at] = 1.0;
++        }
++        words[27] = -1.0;
++        words[48] = 25.0;
++        assert_eq!(Sample::decode(&words, [1920.0, 1080.0]).map(|sample| sample.pose.position), Some([25.0, 0.0, 0.0]));
++        words[48] = f32::NAN;
++        assert!(Sample::decode(&words, [1920.0, 1080.0]).is_none());
++        words[48] = 25.0;
++        assert!(Sample::decode(&words, [0.0, 1080.0]).is_none());
++        words[32] = 2.0;
++        assert!(Sample::decode(&words, [1920.0, 1080.0]).is_none());
++    }
++
++    #[test]
++    fn raw_trace_caps_reads_and_only_pairs_the_same_wait_frame() {
++        let mut state = Trace::new();
++        assert!(state.claim(0, 10).is_some());
++        assert!(state.claim(1, 11).is_none());
++        assert!(state.claim(2, 10).is_some());
++        assert!(state.claim(3, 10).is_none());
++        assert!(state.claim(999, 12).is_none());
++        assert!(state.claim(1000, 12).is_some());
++        assert_eq!(state.counts.attempted, 3);
++    }
++
++    #[test]
++    fn raw_trace_read_slots_bound_slow_reads_across_windows_and_release_on_drop() {
++        let active = AtomicU8::new(0);
++        let first = read_slot(&active);
++        let second = read_slot(&active);
++        assert!(first.is_some());
++        assert!(second.is_some());
++        assert!(read_slot(&active).is_none());
++        assert_eq!(active.load(Ordering::Relaxed), 2);
++        drop(first);
++        let third = read_slot(&active);
++        assert!(third.is_some());
++        drop(second);
++        drop(third);
++        assert_eq!(active.load(Ordering::Relaxed), 0);
++    }
++
++    #[test]
++    fn raw_trace_ambiguity_never_returns_a_pose() {
++        let mut state = Trace::new();
++        let first = permit(&mut state, 0, 10);
++        let second = permit(&mut state, 1, 10);
++        state.complete(second, Ok(sample(2.0)));
++        state.complete(first, Ok(sample(1.0)));
++        let seen = state.snapshot(2);
++        assert_eq!(seen.status, Status::Ambiguous);
++        assert!(seen.pose.is_none());
++        assert_eq!(seen.counts.valid, 2);
++    }
++
++    #[test]
++    fn raw_trace_identical_candidates_can_be_reported_but_not_pending_reads() {
++        let mut state = Trace::new();
++        let first = permit(&mut state, 0, 10);
++        let second = permit(&mut state, 1, 10);
++        state.complete(first, Ok(sample(1.0)));
++        assert_eq!(state.snapshot(1).status, Status::Unknown);
++        state.complete(second, Ok(sample(1.0)));
++        let seen = state.snapshot(2);
++        assert_eq!(seen.status, Status::DecodedCandidate);
++        assert_eq!(seen.pose, Some(sample(1.0).pose));
++    }
++
++    #[test]
++    fn raw_trace_stale_and_unknown_states_do_not_resurrect_a_pose() {
++        let mut state = Trace::new();
++        let first = permit(&mut state, 0, 10);
++        state.complete(first, Ok(sample(1.0)));
++        assert_eq!(state.snapshot(STALE_MS).status, Status::DecodedCandidate);
++        assert_eq!(state.snapshot(STALE_MS + 1).status, Status::Stale);
++        assert!(state.snapshot(STALE_MS + 1).pose.is_none());
++        state.unknown();
++        assert_eq!(state.snapshot(10).status, Status::Unknown);
++        assert!(state.snapshot(10).pose.is_none());
++    }
++
++    #[test]
++    fn raw_trace_reset_invalidates_a_read_in_flight() {
++        let mut state = Trace::new();
++        let old = permit(&mut state, 0, 10);
++        state.sync_epoch(1);
++        state.complete(old, Ok(sample(1.0)));
++        assert_eq!(state.snapshot(2).status, Status::Unknown);
++        assert!(state.snapshot(2).pose.is_none());
++        assert_eq!(state.counts.unknown, 1);
++        assert_eq!(state.counts.resets, 1);
++        assert!(state.claim(2, 11).is_none());
++    }
++
++    #[test]
++    fn raw_trace_late_old_window_cannot_replace_a_new_candidate() {
++        let mut state = Trace::new();
++        let old = permit(&mut state, 0, 10);
++        let fresh = permit(&mut state, 1000, 20);
++        state.complete(fresh, Ok(sample(2.0)));
++        state.complete(old, Ok(sample(1.0)));
++        assert_eq!(state.snapshot(1001).pose, Some(sample(2.0).pose));
++        assert_eq!(state.counts.unknown, 1);
++    }
++
++    #[test]
++    fn raw_trace_counts_rejections_and_unreadable_without_a_fallback() {
++        let mut state = Trace::new();
++        let wrong = permit(&mut state, 0, 10);
++        state.complete(wrong, Err(SampleReadError::WrongSize));
++        assert_eq!(state.snapshot(1).status, Status::Rejected);
++        assert_eq!(state.counts.rejected, 1);
++        let unreadable = permit(&mut state, 1000, 20);
++        state.complete(unreadable, Err(SampleReadError::Unreadable));
++        assert_eq!(state.snapshot(1001).status, Status::Unknown);
++        assert!(state.snapshot(1001).pose.is_none());
++        assert_eq!(state.counts.unknown, 1);
++    }
++
++    #[test]
++    fn raw_trace_reports_at_most_once_a_second_even_across_resets() {
++        let mut state = Trace::new();
++        assert_eq!(state.report(0).map(|s| s.status), Some(Status::Unknown));
++        assert!(state.report(999).is_none());
++        state.sync_epoch(1);
++        assert!(state.report(999).is_none());
++        assert!(state.report(1000).is_some());
++        assert!(state.report(1000).is_none());
++    }
++}
